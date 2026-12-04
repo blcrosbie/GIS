@@ -57,11 +57,12 @@ All paths are under `s3://<bucket>/curated/`. Sizes are as of November 2026.
 
 | Dataset | Coverage | Size | Built by |
 |---|---|---|---|
-| **Boundaries**<br/>`boundaries/` | 22 TIGER/Line layers:<br/>• **2011–2025:** state, county, tract, block group, place, CBSA, congressional and state legislative districts<br/>• **2020–2025:** ZCTA<br/>• **2025 only:** urban areas, CSA, metro divisions, county subdivisions, PUMAs and tribal areas<br/>Every row carries H3 (res 5 and 7) and bounding-box keys. | 18.5 GiB | [`scripts/tiger_to_lake.py`](scripts/tiger_to_lake.py) |
+| **Boundaries**<br/>`boundaries/` | 23 TIGER/Line layers:<br/>• **2011–2025:** state, county, tract, block group, place, CBSA, congressional and state legislative districts<br/>• **2020–2025:** ZCTA<br/>• **2025 only:** urban areas, CSA, metro divisions, county subdivisions, PUMAs and tribal areas<br/>• **2020 census blocks:** BLOCKS_COUNT shapes, one file per state, with land and water area and the Census internal point<br/>Every row carries H3 (res 5 and 7) and bounding-box keys. | BOUNDARIES_SIZE | [`scripts/tiger_to_lake.py`](scripts/tiger_to_lake.py) |
 | **ACS 5-year**<br/>`acs/` | 1,201 tables in all:<br/>• **2020–2024:** every table at every geography, with margins of error<br/>• **2014–2019:** GeoAgent's 12 core tables at 8 levels | 71.6 GiB | [`warehouse/load/load_acs_summary_file.py`](warehouse/load/load_acs_summary_file.py),<br/>[`scripts/acs_api_to_lake.py`](scripts/acs_api_to_lake.py) |
-| **Reference**<br/>`reference/` | • Census Gazetteer 2025<br/>• 2020 ZCTA relationship files<br/>• USDA RUCA 2020 codes (tract and ZIP)<br/>• LEHD LODES 8 block-level jobs, resident workers, commute flows and the block crosswalk | 0.9 GiB | [`scripts/get_reference_data.py`](scripts/get_reference_data.py) |
-| **Jobs**<br/>`derived/lodes/` | LODES 2024 jobs (by wage band and industry) and resident workers, rolled up to tract, block group, county, place, ZCTA, CBSA and state legislative district, plus county-to-county commute flows. Michigan's latest year is 2021; Alaska stopped publishing after 2016. | < 0.1 GiB | [`scripts/lodes_rollup_to_lake.py`](scripts/lodes_rollup_to_lake.py) |
+| **Reference**<br/>`reference/` | • Census Gazetteer 2025<br/>• 2020 ZCTA relationship files<br/>• USDA RUCA 2020 codes (tract and ZIP)<br/>• LEHD LODES 8 block-level jobs, resident workers, commute flows and the block crosswalk<br/>• 2020 Census PL 94-171 people and housing units for every block | REFERENCE_SIZE | [`scripts/get_reference_data.py`](scripts/get_reference_data.py) |
+| **Jobs**<br/>`derived/lodes/` | LODES 2024 jobs (by wage band and industry) and resident workers, rolled up to tract, block group, county, place, ZCTA, CBSA and state legislative district, plus county-to-county commute flows and H3 hexes at resolutions 3–9. Michigan's latest year is 2021; Alaska stopped publishing after 2016. | LODES_SIZE | [`scripts/lodes_rollup_to_lake.py`](scripts/lodes_rollup_to_lake.py),<br/>[`scripts/h3_weights_to_lake.py`](scripts/h3_weights_to_lake.py) |
 | **Urbanicity**<br/>`derived/urbanicity/` | An urban, suburban, exurban or rural class for every 2020 tract, plus the population mix of each county, metro, ZCTA and place | < 0.1 GiB | [`scripts/urbanicity_to_lake.py`](scripts/urbanicity_to_lake.py) |
+| **H3 weights**<br/>`derived/h3_weights/` | How the 2020 people, housing units and land of every block group and tract spread over H3 cells at resolutions 3–9, built from 2020 blocks. GeoAgent uses them to draw any block-group or tract field on hexes. | WEIGHTS_SIZE | [`scripts/h3_weights_to_lake.py`](scripts/h3_weights_to_lake.py) |
 | **Broadcast**<br/>`media/fcc/` | • Every US FM, TV and AM station record, with its licensee<br/>• The protected service contour of each licensed facility<br/>• The population each facility covers, by tract, county, CBSA and ZCTA | 0.1 GiB | [`scripts/fcc_to_lake.py`](scripts/fcc_to_lake.py) |
 
 Two other prefixes are not built here. GeoAgent writes `facts/`, and
@@ -177,8 +178,9 @@ with `--help` for usage.
 |---|---|---|
 | `tiger_to_lake.py` | Census TIGER/Line shapefiles | `boundaries/` |
 | `acs_api_to_lake.py` | Census Data API (the 2014–2019 backfill) | `acs/` |
-| `get_reference_data.py` | Census Gazetteer, ZCTA relationship files, USDA RUCA, LEHD LODES | `reference/` |
+| `get_reference_data.py` | Census Gazetteer, ZCTA relationship files, USDA RUCA, LEHD LODES, 2020 PL block counts (Census API) | `reference/` |
 | `lodes_rollup_to_lake.py` | LODES blocks and crosswalk, already in the lake | `derived/lodes/` |
+| `h3_weights_to_lake.py` | 2020 blocks, PL counts and LODES, already in the lake | `derived/h3_weights/`, `derived/lodes/` (H3 levels) |
 | `urbanicity_to_lake.py` | RUCA, ACS, Gazetteer and boundaries, already in the lake | `derived/urbanicity/` |
 | `fcc_to_lake.py` | FCC station lists and the FCC contour API | `media/fcc/` |
 
@@ -228,7 +230,7 @@ every dataset.
 
 | Done | Next |
 |---|---|
-| • Boundaries, 2011–2025<br/>• ACS 5-year, 2014–2024<br/>• Gazetteer, RUCA, ZCTA relationships<br/>• LODES jobs at 8 levels, plus commute flows<br/>• Urbanicity classes<br/>• FCC stations, contours and coverage<br/>• The agent benchmark | • Station ownership, from FCC licensee to parent company<br/>• Block-level and H3 population weights, for exact drawn-shape queries<br/>• A newspaper and digital outlet dataset (the FCC has none)<br/>• Bringing the IRS and Copernicus fetchers into the lake |
+| • Boundaries, 2011–2025<br/>• ACS 5-year, 2014–2024<br/>• Gazetteer, RUCA, ZCTA relationships<br/>• LODES jobs at 8 levels and on H3 hexes, plus commute flows<br/>• Urbanicity classes<br/>• FCC stations, contours and coverage<br/>• 2020 blocks with people and housing units, and H3 population weights at resolutions 3–9<br/>• The agent benchmark | • Station ownership, from FCC licensee to parent company<br/>• A newspaper and digital outlet dataset (the FCC has none)<br/>• Bringing the IRS and Copernicus fetchers into the lake |
 
 ## How it got here
 

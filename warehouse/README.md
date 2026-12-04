@@ -45,12 +45,15 @@ set -a; . ./.env; set +a          # LAKE_TARGETS=aws, LAKE_AWS_* (see .env.examp
 .venv/bin/python ../scripts/tiger_to_lake.py --year 2025 --layers zcta --dry-run   # where the zips come from
 .venv/bin/python ../scripts/tiger_to_lake.py --year 2025 --layers zcta,uac,csa,metdiv,cousub
 .venv/bin/python ../scripts/tiger_to_lake.py --year 2020,2021,2022,2023,2024 --layers zcta
+.venv/bin/python ../scripts/tiger_to_lake.py --year 2020 --layers tabblock      # 2020 blocks, one partition per state
 
 # reference tables and ACS
 .venv/bin/python ../scripts/get_reference_data.py gazetteer rel ruca --year 2025
 .venv/bin/python ../scripts/get_reference_data.py lodes --lodes-year 2024 --od
 .venv/bin/python ../scripts/get_reference_data.py lodes --lodes-year 2021 --states mi --od   # MI lags
+.venv/bin/python ../scripts/get_reference_data.py pl                   # 2020 block people + housing units (CENSUS_API_KEY)
 .venv/bin/python ../scripts/lodes_rollup_to_lake.py                    # jobs by tract/bg/county/place/zcta/cbsa/sld + county flows
+.venv/bin/python ../scripts/h3_weights_to_lake.py weights lodes        # H3 res 3-9 weights, LODES on hexes (after the three above)
 .venv/bin/python load/load_acs_summary_file.py --year 2024 --root /big/disk/acs-sf lake --staging /big/disk/tmp   # 2020+ (downloads 12 GB once)
 .venv/bin/python ../scripts/acs_api_to_lake.py --years 2014-2019                         # older releases (CENSUS_API_KEY)
 
@@ -79,12 +82,17 @@ GEOIDs are only unique within one layer and vintage: county `01001`, SLDU
 
 ```
 boundaries/boundary_type=<STATE|COUNTY|TRACT|BG|...>/year=<YYYY>/part-0.parquet   GeoParquet, EPSG:4326
+boundaries/boundary_type=TABBLOCK20/year=2020/state=<st>/part-0.parquet          2020 blocks, + ALAND20 AWATER20 INTPTLAT20 INTPTLON20
 attributes/boundary_type=<...>/year=<YYYY>/part-0.parquet                       EAV facts joined to boundary type
 acs/vintage=<YYYY>/table=<b19013|...>/part-0.parquet                             ACS 5-year, one wide file per table
 reference/gazetteer|rel2020|ruca|lodes/...                                       see ../scripts/get_reference_data.py
+reference/dec2020_pl/state=<st>/part-0.parquet                                   2020 block people + housing units (geoid, pop, hu)
 derived/urbanicity/vintage=<YYYY>/level=<tract|county|cbsa|zcta|place>/          class + population mix
 derived/lodes/year=<YYYY>/level=<tract|bg|county|place|zcta|cbsa|sldu|sldl>/     jobs, resident workers
 derived/lodes/year=<YYYY>/level=county_flow/                                     county-to-county commute flows
+derived/lodes/year=<YYYY>/level=h3_r<3..9>/state=<st>/                           jobs, workers per H3 cell (geoid = cell)
+derived/h3_weights/vintage=2020/res=<3..9>/state=<st>/[county=<c>/]              BG/tract -> H3 population weights
+derived/h3_weights/vintage=2020/manifest.json                                    every weights file, for browsers
 media/fcc/stations/snapshot=<DATE>/                                              every US FM/TV/AM record, licensee
 media/fcc/contours/snapshot=<DATE>/band=<fm|tv|am>/                              service contour polygons (GeoParquet)
 media/fcc/coverage/snapshot=<DATE>/level=<station|county|cbsa|zcta|tract>/       population covered per station
@@ -108,6 +116,17 @@ per square mile as the cut points: urban, suburban, exurban (metro
 commuting fringe, low-density metro, small cities inside a metro) and rural.
 Other levels carry the population mix and the plurality class. Rules are in
 the script's docstring.
+
+H3 weights (`h3_weights_to_lake.py`) spread each 2020 block group's and
+tract's people, housing units and land over H3 cells at resolutions 3 to 9.
+They let a browser color hexes with any BG or tract field by
+population-weighted areal interpolation: a count becomes
+`sum(value * w_pop)` per cell. Small blocks go to the cell of their internal
+point; bigger ones are split evenly over the res-9 cells whose centers they
+contain. LODES needs no weights, because it is counted by block: its blocks
+go straight to cells the same way (`level=h3_r<N>`). A state whose res-9
+weights file would pass 50 MB gets res 8 and 9 per county; `manifest.json`
+lists the files.
 
 FCC contours (`fcc_to_lake.py`) are the protected service areas computed by
 the FCC contour API: FM 60/54 dBu, TV noise-limited, AM 2 mV/m. Coverage

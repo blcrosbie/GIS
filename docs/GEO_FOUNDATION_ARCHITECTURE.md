@@ -77,7 +77,8 @@ geo_relationship (from_level, from_geoid, to_level, to_geoid, vintage)
 
 geo_attribute (summary_level, geoid, vintage, attribute_key)  → value  ← ACS / RUCA / derived classes
 
-geo_h3 (h3_r8, summary_level, geoid, vintage, share_pop)  ← fast path for drawn shapes
+geo_h3 (h3, res 3–9, level BG|TRACT, geoid, vintage)  → pop, hu, land_m2, w_pop, w_hu, w_area
+                                                  ← hex maps and the fast path for drawn shapes
 ```
 
 In the lake, `geography` is the `curated/boundaries/` partitions and the other
@@ -111,18 +112,28 @@ built on it should copy:
 | tract → county → state | GEOID prefix (exact nesting) | n/a |
 | tract/BG → CBSA, CSA | county membership | delineation files / county GEOID |
 | ZCTA ↔ tract, county, place, county subdivision | land-area parts from Census, then **population-weighted** with 2020 block counts | `curated/reference/rel2020/` |
-| place ↔ tract | spatial overlay of 2020 blocks (places don't nest) | TIGER blocks + P1 |
+| place ↔ tract | spatial overlay of 2020 blocks (places don't nest) | `boundaries/boundary_type=TABBLOCK20` + `reference/dec2020_pl` |
+| BG / tract → H3 cell, res 3–9 | 2020 blocks to res-9 cells, population-weighted | `curated/derived/h3_weights/vintage=2020/` (`scripts/h3_weights_to_lake.py`) |
 | vintage Y ↔ vintage Y+n | shape overlap (`boundary_crosswalk`, `attribute_on_geography()`) | `warehouse/load/build_crosswalk.sql` |
 
 ## 3. Drawn-shape analysis ("draw an area, get ZIPs and population")
 
 Two paths, chosen by how precise the result needs to be:
 
-1. **Fast (H3), the default.** Population and housing are precomputed per H3 cell
-   (res 8, about 0.7 km²) from 2020 blocks, each cell tagged with its ZCTA, tract,
-   county and place. DuckDB fills the drawn polygon with cells (`h3_polygon_wkt_to_cells`)
-   and joins the cell table. That's one indexed-by-key lookup, not an overlay, so
-   it's fast enough for live previews while the user drags.
+1. **Fast (H3), the default.** 2020 people, housing units and land are
+   precomputed per H3 cell at resolutions 3 to 9, from 2020 blocks, as weights
+   for every block group and tract (`curated/derived/h3_weights/`). A small block
+   goes to the cell of its internal point. A bigger one is split evenly over the
+   res-9 cells whose centers it contains.
+   - **Hex maps:** the same weights color hexes with any BG or tract field. A
+     count becomes `sum(value × w_pop)` per cell; a rate or median is weighted
+     by the people the cell takes from each geoid.
+   - **Drawn shapes:** DuckDB fills the drawn polygon with cells
+     (`h3_polygon_wkt_to_cells`) and joins the weights. That's a lookup by key,
+     not an overlay, so it's fast enough for live previews while the user drags.
+
+   LODES jobs and workers are counted by block, so they go straight to cells the
+   same way (`derived/lodes/year=2024/level=h3_r<N>`).
 2. **Exact, on release.** Block groups are prefiltered by bbox/`h3_r5` from the lake,
    intersected with the shape in DuckDB spatial, and each group's ACS counts are
    apportioned by the **population** share inside the shape (2020 block populations
@@ -224,9 +235,9 @@ trajectories are exported as fine-tuning data for a smaller, cheaper GeoLLM.
 | ACS 5-year 2014–2019, GeoAgent's 12 tables, 8 levels | In lake (`scripts/acs_api_to_lake.py`); 2010-census tracts/BGs/ZCTAs |
 | Gazetteer 2025, ZCTA relationship files, RUCA 2020 | In lake (`scripts/get_reference_data.py`) |
 | LODES 8 jobs, resident workers, commute flows | In lake: block level under `reference/lodes` (2024; Michigan 2021; Alaska not published since 2016), rollups under `derived/lodes/year=2024` (`scripts/lodes_rollup_to_lake.py`): tract, block group, county, place, ZCTA, CBSA and state legislative district (SLDU/SLDL), plus county-to-county flows. Place, ZCTA, CBSA and district membership come from the LODES block crosswalk; blocks outside any such area are left out |
+| 2020 blocks, block people and housing units, H3 weights | In lake for the 50 states, DC and Puerto Rico:<br/>• TIGER 2020 blocks, one partition per state (`boundaries/boundary_type=TABBLOCK20/year=2020/state=<st>`, `tiger_to_lake.py --layers tabblock`)<br/>• PL 94-171 people and housing units per block, matching the Census state totals exactly (`reference/dec2020_pl`, `get_reference_data.py pl`)<br/>• BG and tract → H3 weights at res 3–9 (`derived/h3_weights/vintage=2020`), and LODES jobs and workers on H3 res 3–9 (`derived/lodes/year=2024/level=h3_r<N>`), both from `scripts/h3_weights_to_lake.py`<br/>WEIGHTS_STATUS_NUMBERS |
 | Urban/suburban/exurban/rural | In lake, ACS 2024 (`scripts/urbanicity_to_lake.py`) |
 | FCC stations, contours, coverage (FM, TV, Class A, AM) | In lake (`scripts/fcc_to_lake.py --services core`); translators/LPFM/LPTV with `--services all` |
 | Station ownership (parent companies) | Next: LMS dump ownership tables → licensee → parent |
 | Newspapers / digital outlets | Not in FCC data; needs the client's list or a news-outlet dataset |
-| Block-level population weights, H3 weights | Next |
 | Agent benchmark | `geo-llm-lab/evals` (new) |

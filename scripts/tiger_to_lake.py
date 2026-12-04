@@ -28,10 +28,23 @@ serves them for free, so only the built GeoParquet goes to the lake.
 Vintage-suffixed layers (zcta520, uac20, puma20, cd119) take the highest suffix
 available and carry it in boundary_type (ZCTA520, UAC20, PUMA20, CD119).
 
+Census blocks (tabblock -> TABBLOCK20, about 8.2 million shapes) are too big
+for one national file, so they get one partition per state, named by USPS
+code, for the 50 states, DC and Puerto Rico (the island areas have no PL
+94-171 counts and are skipped):
+
+  curated/boundaries/boundary_type=TABBLOCK20/year=<Y>/state=<st>/part-0.parquet
+
+They carry the same columns as every other layer, plus ALAND20 and AWATER20
+(square meters, BIGINT) and INTPTLAT20 / INTPTLON20 (the Census internal
+point, DOUBLE), just before geometry. --states limits them to some states,
+and --out is then a directory that receives <out>/<key>.
+
 Usage:
   python tiger_to_lake.py --year 2025 --layers zcta
   python tiger_to_lake.py --year 2020,2022,2023,2024,2025 --layers zcta --force
   python tiger_to_lake.py --year 2025 --layers sldu,sldl --dry-run
+  python tiger_to_lake.py --year 2020 --layers tabblock --states de,ri --out ./blocks_test
 """
 
 import argparse
@@ -47,7 +60,9 @@ import duckdb
 import requests
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "warehouse"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import lake_targets  # noqa: E402
+from get_reference_data import STATE_FIPS  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("tiger")
@@ -74,6 +89,13 @@ LAYERS = {
     "sldl":   ("sldl",   False, False),
     "puma":   ("puma",   False, True),
     "zcta":   ("zcta5",  True,  True),
+    "tabblock": ("tabblock", False, True),
+}
+# Layers written as one partition per state instead of one file per year.
+PER_STATE = {"tabblock"}
+# Extra source columns kept for some boundary types: name -> DuckDB type.
+EXTRA_COLS = {
+    "TABBLOCK20": {"ALAND20": "BIGINT", "AWATER20": "BIGINT", "INTPTLAT20": "DOUBLE", "INTPTLON20": "DOUBLE"},
 }
 
 
@@ -184,9 +206,11 @@ def sql_str(v):
     return "'" + str(v).replace("'", "''") + "'"
 
 
-def stage(con, zips):
+def stage(con, zips, extra=None):
     """All files of one layer into a temp table, columns normalized:
-    vintage suffixes stripped (GEOID20 -> GEOID), upper-cased."""
+    vintage suffixes stripped (GEOID20 -> GEOID), upper-cased. `extra`
+    (name -> type) columns are carried under their source names."""
+    extra = extra or {}
     con.execute("DROP TABLE IF EXISTS _src")
     for i, z in enumerate(zips):
         path = "/vsizip/" + z.replace("\\", "/")
@@ -202,8 +226,12 @@ def stage(con, zips):
         if geoid is None:
             sys.exit(f"{os.path.basename(z)}: no GEOID column in {cols}")
         pick_ = lambda n: f'"{up[n]}"::VARCHAR' if n in up else "NULL::VARCHAR"
+        missing = [c for c in extra if c not in up]
+        if missing:
+            sys.exit(f"{os.path.basename(z)}: no {missing} column in {cols}")
+        extras = "".join(f'trim("{up[c]}"::VARCHAR)::{t} AS {c}, ' for c, t in extra.items())
         select = (f'SELECT trim("{geoid}") AS geoid, {pick_("NAME")} AS name, '
-                  f'{pick_("NAMELSAD")} AS namelsad, geom FROM ST_Read({sql_str(path)})')
+                  f'{pick_("NAMELSAD")} AS namelsad, {extras}geom FROM ST_Read({sql_str(path)})')
         con.execute(("CREATE TEMP TABLE _src AS " if i == 0 else "INSERT INTO _src ") + select)
     return con.execute("SELECT count(*) FROM _src").fetchone()[0]
 
@@ -225,10 +253,11 @@ def build(con, year, btype, out):
     dupes = con.execute("SELECT geoid FROM _src GROUP BY 1 HAVING count(*) > 1 LIMIT 5").fetchall()
     if dupes:
         sys.exit(f"{btype} {year}: duplicate GEOIDs in source: {[d[0] for d in dupes]}")
+    extras = "".join(f"{c}, " for c in EXTRA_COLS.get(btype, {}))
     con.execute(f"""
     COPY (
       WITH g AS (
-        SELECT geoid, name, namelsad,
+        SELECT geoid, name, namelsad, {extras}
                CASE WHEN ST_IsValid(geom) THEN geom ELSE ST_MakeValid(geom) END AS geom
         FROM _src
       ), p AS (
@@ -252,23 +281,58 @@ def build(con, year, btype, out):
              h3_latlng_to_cell_string(ST_Y(pt), ST_X(pt), 7) AS h3_r7,
              ST_XMin(geom) AS xmin, ST_YMin(geom) AS ymin,
              ST_XMax(geom) AS xmax, ST_YMax(geom) AS ymax,
-             ST_SetCRS(geom, 'OGC:CRS84') AS geometry
+             {extras}ST_SetCRS(geom, 'OGC:CRS84') AS geometry
       FROM p
       ORDER BY h3_r5, geoid
     ) TO {sql_str(out)} (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE 50000)""")
     return con.execute("SELECT count(*) FROM read_parquet(?)", [out]).fetchone()[0]
 
 
+def build_per_state(con, src, kind, refs, year, btype, states, a, targets, staging):
+    """One partition per state (PER_STATE layers). Island areas are skipped."""
+    usps = {f: s for s, f in STATE_FIPS.items()}
+    for ref in refs:
+        st = usps.get(re.match(r"tl_\d{4}_(\d\d)_", os.path.basename(ref)).group(1))
+        if st is None or (states and st not in states):
+            continue
+        key = f"curated/boundaries/boundary_type={btype}/year={year}/state={st}/part-0.parquet"
+        if targets and not a.force and all(t.head(key) for t in targets):
+            log.info("skip %s (already in the lake; --force to rebuild)", key)
+            continue
+        log.info("%s %s %s: from %s -> %s", btype, year, st, kind, key)
+        if a.dry_run:
+            continue
+        t0 = time.time()
+        z = src.fetch(kind, ref)
+        n_src = stage(con, [z], EXTRA_COLS.get(btype))
+        root = os.path.abspath(a.out) if a.out else os.path.join(staging, "lake")
+        out = os.path.join(root, key.replace("/", os.sep))
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        n = build(con, year, btype, out + ".tmp")
+        os.replace(out + ".tmp", out)
+        if n != n_src:
+            sys.exit(f"{key}: wrote {n} rows, source has {n_src}")
+        if not a.out:
+            lake_targets.publish(out, key, targets)
+            os.remove(out)
+        if not a.keep_raw and kind != "local":
+            os.remove(z)
+        log.info("%s %s rows=%d in %.0fs", "wrote" if a.out else "published",
+                 out if a.out else key, n, time.time() - t0)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--year", required=True, help="one year or a comma list")
     ap.add_argument("--layers", required=True, help=f"comma list of {','.join(LAYERS)}")
+    ap.add_argument("--states", help="per-state layers (tabblock) only: USPS codes, e.g. de,ri (default: all)")
     ap.add_argument("--root", help="local TIGER tree (<root>/<Y>/tl_*.zip), tried first")
     ap.add_argument("--staging", default=os.getenv("LAKE_STAGING") or tempfile.gettempdir())
     ap.add_argument("--force", action="store_true", help="rebuild even if the partition is already in the lake")
     ap.add_argument("--keep-raw", action="store_true", help="keep downloaded zips in staging")
     ap.add_argument("--dry-run", action="store_true", help="resolve sources and keys, write nothing")
-    ap.add_argument("--out", help="write the parquet here and stop (no upload); for testing")
+    ap.add_argument("--out", help="write the parquet here and stop (no upload); for testing. "
+                                  "For per-state layers, a directory that receives <out>/<key>")
     a = ap.parse_args(argv)
 
     layers = [s.strip() for s in a.layers.split(",") if s.strip()]
@@ -276,6 +340,11 @@ def main(argv=None):
     if unknown:
         ap.error(f"unknown layer(s) {sorted(unknown)}; choose from {','.join(LAYERS)}")
     years = [int(y) for y in a.year.split(",")]
+    states = [s.strip().lower() for s in a.states.split(",") if s.strip()] if a.states else None
+    if states and not set(layers) <= PER_STATE:
+        ap.error(f"--states only applies to per-state layers ({','.join(sorted(PER_STATE))})")
+    if set(states or []) - set(STATE_FIPS):
+        ap.error(f"unknown state(s) {sorted(set(states) - set(STATE_FIPS))}")
 
     local_only = bool(a.out)
     targets = [] if local_only else lake_targets.load_targets()
@@ -288,6 +357,9 @@ def main(argv=None):
             kind, refs, btype = src.resolve(year, layer)
             if not refs:
                 log.warning("%s %s: no source zips found, skipped", layer, year)
+                continue
+            if layer in PER_STATE:
+                build_per_state(con, src, kind, refs, year, btype, states, a, targets, staging)
                 continue
             key = f"curated/boundaries/boundary_type={btype}/year={year}/part-0.parquet"
             if targets and not a.force and all(t.head(key) for t in targets):

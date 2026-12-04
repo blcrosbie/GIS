@@ -132,6 +132,29 @@ def check(con) -> None:
     log.info("checks passed: block groups = tracts; places, districts, ZCTAs, CBSAs <= counties")
 
 
+def latest(con, src: str, kind: str, year: int) -> list[str]:
+    """Files to use for one kind: per state, the target year when present, else
+    the latest <= target. RAC and OD follow the WAC year (call "wac" first): a
+    state that did not supply its own UI data (Michigan, Alaska) still gets a
+    RAC file, but it only counts residents working out of state or federally,
+    so it must not be mixed with jobs. Leaves temp table pick_<kind>."""
+    con.execute(f"""
+    CREATE OR REPLACE TEMP TABLE pick_{kind} AS
+    WITH f AS (
+      SELECT regexp_extract(file, 'state=([a-z]+)', 1) AS state,
+             regexp_extract(file, 'year=([0-9]+)', 1)::INT AS year
+      FROM glob('{src}/kind={kind}/year=*/state=*/part-0.parquet'))
+    SELECT state, max(year) AS year FROM f
+    WHERE year <= {year}
+      {"AND (state, year) IN (SELECT (state, year) FROM pick_wac)" if kind != "wac" else ""}
+    GROUP BY state""")
+    files = [f"{src}/kind={kind}/year={y}/state={s}/part-0.parquet"
+             for s, y in con.execute(f"SELECT state, year FROM pick_{kind} ORDER BY state").fetchall()]
+    old = con.execute(f"SELECT state, year FROM pick_{kind} WHERE year <> {year}").fetchall()
+    log.info("%s: %d states%s", kind, len(files), f" (older: {old})" if old else "")
+    return files
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--year", type=int, default=2024, help="target year; states without it use their latest")
@@ -146,28 +169,9 @@ def main(argv=None):
     lake_targets.register_duckdb(con, targets)
     src = targets[0].url("curated/reference/lodes")
 
-    def latest(kind):
-        """(state, year) to use: the target year when present, else the latest <= target.
-        RAC follows the WAC year: a state that did not supply its own UI data
-        (Michigan, Alaska) still gets a RAC file, but it only counts residents
-        working out of state or federally, so it must not be mixed with jobs."""
-        con.execute(f"""
-        CREATE OR REPLACE TEMP TABLE pick_{kind} AS
-        WITH f AS (
-          SELECT regexp_extract(file, 'state=([a-z]+)', 1) AS state,
-                 regexp_extract(file, 'year=([0-9]+)', 1)::INT AS year
-          FROM glob('{src}/kind={kind}/year=*/state=*/part-0.parquet'))
-        SELECT state, max(year) AS year FROM f
-        WHERE year <= {a.year}
-          {"AND (state, year) IN (SELECT (state, year) FROM pick_wac)" if kind != "wac" else ""}
-        GROUP BY state""")
-        files = [f"{src}/kind={kind}/year={y}/state={s}/part-0.parquet"
-                 for s, y in con.execute(f"SELECT state, year FROM pick_{kind} ORDER BY state").fetchall()]
-        old = con.execute(f"SELECT state, year FROM pick_{kind} WHERE year <> {a.year}").fetchall()
-        log.info("%s: %d states%s", kind, len(files), f" (older: {old})" if old else "")
-        return files
-
-    wac, rac, od = latest("wac"), latest("rac"), latest("od")
+    wac = latest(con, src, "wac", a.year)
+    rac = latest(con, src, "rac", a.year)
+    od = latest(con, src, "od", a.year)
     lst = lambda fs: "[" + ", ".join(f"'{f}'" for f in fs) + "]"
     year = "regexp_extract(filename, 'year=([0-9]+)', 1)::INT AS lodes_year"
     con.execute(f"""
